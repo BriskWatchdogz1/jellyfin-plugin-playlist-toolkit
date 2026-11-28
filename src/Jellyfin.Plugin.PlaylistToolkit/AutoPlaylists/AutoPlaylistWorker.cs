@@ -277,6 +277,11 @@ public sealed class AutoPlaylistWorker : IHostedService, IDisposable
         {
             if (e.Item is Playlist playlist && Plugin.Instance is { } plugin)
             {
+                if (Services.BadgeColors.Forget(plugin.Configuration, playlist.Id))
+                {
+                    plugin.SaveConfiguration();
+                }
+
                 var entry = AutoPlaylistEntry.FindByPlaylist(plugin.Configuration, playlist.Id);
                 if (entry is not null)
                 {

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
+using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Plugin.PlaylistToolkit.Api;
 using MediaBrowser.Controller.Dto;
@@ -23,6 +24,7 @@ public class PlaylistContentService
     private readonly IPlaylistManager _playlistManager;
     private readonly IUserDataManager _userDataManager;
     private readonly IContainerDislikeReader _containerDislikes;
+    private readonly PlaylistSortService _sorter;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="PlaylistContentService"/> class.
@@ -31,9 +33,11 @@ public class PlaylistContentService
     /// <param name="playlistManager">Playlist manager.</param>
     /// <param name="userDataManager">User data manager.</param>
     /// <param name="containerDislikes">Reader for the albums and artists a user disliked.</param>
-    public PlaylistContentService(ILibraryManager libraryManager, IPlaylistManager playlistManager, IUserDataManager userDataManager, IContainerDislikeReader containerDislikes)
+    /// <param name="sorter">Sort service (a playlist that is kept sorted is put in order before the call returns).</param>
+    public PlaylistContentService(ILibraryManager libraryManager, IPlaylistManager playlistManager, IUserDataManager userDataManager, IContainerDislikeReader containerDislikes, PlaylistSortService sorter)
     {
         _containerDislikes = containerDislikes;
+        _sorter = sorter;
         _libraryManager = libraryManager;
         _playlistManager = playlistManager;
         _userDataManager = userDataManager;
@@ -186,27 +190,70 @@ public class PlaylistContentService
     }
 
     /// <summary>
-    /// Describes how a track relates to a playlist: already in it, or the same song from another album.
+    /// Finds the visible songs that count as the same song as <paramref name="track"/> (same title and first artist,
+    /// compared after normalizing) with one library query, so no playlist has to be loaded to look for them.
     /// </summary>
-    /// <param name="playlist">Playlist.</param>
     /// <param name="user">User.</param>
     /// <param name="track">The track.</param>
-    /// <returns>Whether the track is in the playlist, and the album of a same-named song otherwise.</returns>
-    public (bool Contains, string? SimilarAlbum) Relation(Playlist playlist, User user, BaseItem track)
+    /// <returns>Album of each such song by item id; empty when the track has no usable title and artist.</returns>
+    public Dictionary<Guid, string> FindSameSongs(User user, BaseItem track)
     {
-        if (playlist.LinkedChildren.Any(c => c.ItemId.HasValue && c.ItemId.Value.Equals(track.Id)))
-        {
-            return (true, null);
-        }
-
+        var result = new Dictionary<Guid, string>();
         var key = TextKeys.SongKey(track);
         if (key is null)
         {
-            return (false, null);
+            return result;
         }
 
-        var match = GetVisibleEntries(playlist, user).Select(e => e.Item2).FirstOrDefault(i => TextKeys.SongKey(i) == key);
-        return (false, match is null ? null : (match.Album ?? string.Empty));
+        var isVisible = VisibilityCheck(user);
+        var candidates = _libraryManager.GetItemList(new InternalItemsQuery
+        {
+            IncludeItemTypes = [BaseItemKind.Audio],
+            Recursive = true,
+            Name = track.Name,
+            DtoOptions = new DtoOptions(false)
+        });
+        foreach (var candidate in candidates)
+        {
+            if (!candidate.Id.Equals(track.Id) && TextKeys.SongKey(candidate) == key && isVisible(candidate))
+            {
+                result[candidate.Id] = candidate.Album ?? string.Empty;
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Describes how a track relates to a playlist: already in it, or the same song from another album. Only the
+    /// playlist's list of entries is read, never the items behind it.
+    /// </summary>
+    /// <param name="playlist">Playlist.</param>
+    /// <param name="trackId">The track.</param>
+    /// <param name="sameSongs">Result of <see cref="FindSameSongs"/>.</param>
+    /// <returns>Whether the track is in the playlist, and the album of a same-named song otherwise.</returns>
+    public static (bool Contains, string? SimilarAlbum) Relation(Playlist playlist, Guid trackId, IReadOnlyDictionary<Guid, string> sameSongs)
+    {
+        string? similar = null;
+        foreach (var child in playlist.LinkedChildren)
+        {
+            if (!child.ItemId.HasValue)
+            {
+                continue;
+            }
+
+            if (child.ItemId.Value.Equals(trackId))
+            {
+                return (true, null);
+            }
+
+            if (similar is null && sameSongs.TryGetValue(child.ItemId.Value, out var album))
+            {
+                similar = album;
+            }
+        }
+
+        return (false, similar);
     }
 
     /// <summary>
@@ -245,6 +292,10 @@ public class PlaylistContentService
         }
 
         await _playlistManager.AddItemToPlaylistAsync(playlist.Id, trackIds, null, user.Id).ConfigureAwait(false);
+
+        // A playlist that is kept sorted is in order when the answer goes back, so a page that opens right after sees it. Changes
+        // from other apps are left to the worker.
+        await _sorter.ReapplyAsync(playlist.Id).ConfigureAwait(false);
         return trackIds.Length;
     }
 

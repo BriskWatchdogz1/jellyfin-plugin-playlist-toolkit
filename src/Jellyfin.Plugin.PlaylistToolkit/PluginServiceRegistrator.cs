@@ -23,6 +23,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<M3uService>();
         serviceCollection.AddSingleton<IUserMarkStore, UserDataMarkStore>();
         serviceCollection.AddSingleton<ArtistNames.ArtistSortService>();
+        serviceCollection.AddSingleton<PlaylistSortService>();
+        serviceCollection.AddSingleton<PlaylistSortWorker>();
+        serviceCollection.AddHostedService(provider => provider.GetRequiredService<PlaylistSortWorker>());
         serviceCollection.AddSingleton<AutoPlaylistService>();
         serviceCollection.AddSingleton<AutoPlaylistWorker>();
         serviceCollection.AddHostedService(provider => provider.GetRequiredService<AutoPlaylistWorker>());

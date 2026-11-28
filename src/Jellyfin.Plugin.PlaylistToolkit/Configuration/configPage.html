@@ -6,6 +6,12 @@
 </head>
 <body>
 <div id="PlaylistToolkitConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-checkbox">
+    <style>
+        /* A note under a switch or a field has air to the next switch (the stock rules give it none). */
+        #PlaylistToolkitConfigForm .fieldDescription { margin-bottom: 1.2em; }
+        #PlaylistToolkitConfigForm .inputContainer .fieldDescription { margin-bottom: 0; }
+        #PlaylistToolkitConfigForm .inputContainer { margin-bottom: 1.4em; }
+    </style>
     <div data-role="content">
         <div class="content-primary">
             <form id="PlaylistToolkitConfigForm">
@@ -31,10 +37,11 @@
                 <div class="selectContainer">
                     <label class="selectLabel" for="SmartShuffleArtistDislikeScope">Songs a disliked artist covers in smart shuffle</label>
                     <select is="emby-select" id="SmartShuffleArtistDislikeScope" class="emby-select-withcolor emby-select">
-                        <option value="AlbumArtist">Songs of the artist's own albums (album artist)</option>
-                        <option value="AlbumOrMainArtist">Album artist, or first-named artist of the song</option>
-                        <option value="AnyArtist">Every song the artist appears on, guests included</option>
+                        <option value="AlbumArtist">Own albums only</option>
+                        <option value="AlbumOrMainArtist">Own albums and first-named</option>
+                        <option value="AnyArtist">Every song, guests included</option>
                     </select>
+                    <div class="fieldDescription">Own albums only: songs whose album artist is the disliked artist. Own albums and first-named: also songs on other albums where the artist is named first. Every song, guests included: every song the artist appears on.</div>
                 </div>
                 <label class="checkboxContainer">
                     <input is="emby-checkbox" type="checkbox" id="EditorsCanEditDetails" />
@@ -44,6 +51,11 @@
                     <label class="inputLabel inputLabelUnfocused" for="MaxQueueSize">Tracks per queue request</label>
                     <input is="emby-input" type="number" id="MaxQueueSize" min="1" max="220" required />
                     <div class="fieldDescription">Smart shuffle and "play from here" play the whole list; the web client takes it over in parts of this size. One request of the web client can carry about 227 tracks on Jellyfin 12.4.0 (229 exceed the server's URL limit).</div>
+                </div>
+                <div class="inputContainer">
+                    <label class="inputLabel inputLabelUnfocused" for="RemoteSkipDelayMs">Queue page: milliseconds between "play next" and the skip on another device</label>
+                    <input is="emby-input" type="number" id="RemoteSkipDelayMs" min="0" max="5000" required />
+                    <div class="fieldDescription">"Replay now" on a TV app sends "play next", waits this long and then skips to it, because the app takes the commands one after the other and the insert must be through first. 0 to 5000.</div>
                 </div>
                 <div class="inputContainer">
                     <label class="inputLabel inputLabelUnfocused" for="SmartShuffleRecentHours">Smart shuffle: hours a track counts as recently played</label>
@@ -113,7 +125,7 @@
             var pluginId = 'fd26499b-e4c1-4a7d-8648-a898f06e647b';
             var checkboxes = ['InjectClientScript', 'EnableTrackTable', 'EnableDuplicateWarning', 'SmartShuffleSkipDisliked', 'EditorsCanEditDetails', 'EnableFavoritesPlaylist', 'EnableDislikesPlaylist', 'AutoPlaylistNewestFirst', 'EnableArtistSortFix'];
             var texts = ['FavoritesPlaylistName', 'DislikesPlaylistName', 'SmartShuffleArtistDislikeScope', 'SortArticles'];
-            var numbers = ['MaxQueueSize', 'SmartShuffleRecentHours', 'MaxImageSizeMb', 'MaxDescriptionLength', 'MaxImportSizeKb', 'AutoPlaylistSyncDelaySeconds'];
+            var numbers = ['MaxQueueSize', 'RemoteSkipDelayMs', 'SmartShuffleRecentHours', 'MaxImageSizeMb', 'MaxDescriptionLength', 'MaxImportSizeKb', 'AutoPlaylistSyncDelaySeconds'];
             var page = document.querySelector('#PlaylistToolkitConfigPage');
 
             page.addEventListener('pageshow', function () {

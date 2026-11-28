@@ -49,6 +49,7 @@ public class PlaylistToolkitController : ControllerBase
     private readonly M3uService _m3u;
     private readonly AutoPlaylistService _autoPlaylists;
     private readonly AutoPlaylistWorker _autoWorker;
+    private readonly PlaylistSortService _sorter;
     private readonly ILibraryManager _libraryManager;
     private readonly IPlaylistManager _playlistManager;
     private readonly IUserManager _userManager;
@@ -64,6 +65,7 @@ public class PlaylistToolkitController : ControllerBase
     /// <param name="m3u">M3U service.</param>
     /// <param name="autoPlaylists">Automatic playlist service.</param>
     /// <param name="autoWorker">Automatic playlist worker.</param>
+    /// <param name="sorter">Sort service.</param>
     /// <param name="libraryManager">Library manager.</param>
     /// <param name="playlistManager">Playlist manager.</param>
     /// <param name="userManager">User manager.</param>
@@ -76,6 +78,7 @@ public class PlaylistToolkitController : ControllerBase
         M3uService m3u,
         AutoPlaylistService autoPlaylists,
         AutoPlaylistWorker autoWorker,
+        PlaylistSortService sorter,
         ILibraryManager libraryManager,
         IPlaylistManager playlistManager,
         IUserManager userManager,
@@ -88,6 +91,7 @@ public class PlaylistToolkitController : ControllerBase
         _m3u = m3u;
         _autoPlaylists = autoPlaylists;
         _autoWorker = autoWorker;
+        _sorter = sorter;
         _libraryManager = libraryManager;
         _playlistManager = playlistManager;
         _userManager = userManager;
@@ -95,6 +99,8 @@ public class PlaylistToolkitController : ControllerBase
         _sessionManager = sessionManager;
         _logger = logger;
     }
+
+    private const int MaxBadgeIds = 200;
 
     private static PluginConfiguration Config => Plugin.Instance?.Configuration ?? new PluginConfiguration();
 
@@ -133,6 +139,7 @@ public class PlaylistToolkitController : ControllerBase
             EnableTrackTable = config.EnableTrackTable,
             EnableDuplicateWarning = config.EnableDuplicateWarning,
             MaxQueueSize = Math.Max(1, config.MaxQueueSize),
+            RemoteSkipDelayMs = Math.Clamp(config.RemoteSkipDelayMs, 0, 5000),
             MaxImageBytes = MaxImageBytes(config),
             MaxDescriptionLength = Math.Max(0, config.MaxDescriptionLength),
             SortArticles = config.EnableArtistSortFix ? ArtistNames.ArticleRule.ParseArticles(config.SortArticles) : []
@@ -186,7 +193,7 @@ public class PlaylistToolkitController : ControllerBase
                 OwnerUserId = x.Playlist.OwnerUserId,
                 OwnerName = x.Playlist.OwnerUserId == Guid.Empty ? null : _userManager.GetUserById(x.Playlist.OwnerUserId)?.Username,
                 OpenAccess = x.Playlist.OpenAccess,
-                ShareCount = x.Playlist.Shares.Count,
+                ShareCount = PlaylistAccessService.CountSharedWith(x.Playlist.Shares.Select(share => share.UserId), x.Playlist.OwnerUserId, x.Auto?.UserId),
                 ItemCount = x.Playlist.LinkedChildren.Length
             })
             .OrderBy(p => p.OwnerName ?? p.AutoUserName, StringComparer.OrdinalIgnoreCase)
@@ -257,6 +264,137 @@ public class PlaylistToolkitController : ControllerBase
 
         access.Playlist.Overview = text.Length == 0 ? null : text;
         await access.Playlist.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, CancellationToken.None).ConfigureAwait(false);
+        return NoContent();
+    }
+
+    /// <summary>
+    /// Gets what the playlist cards of the web client show: the number of entries and the badge colour of each
+    /// playlist the caller can see. Ids of playlists the caller cannot see are left out.
+    /// </summary>
+    /// <param name="ids">Playlist ids, comma separated (at most 200 are looked at).</param>
+    /// <returns>One entry per visible playlist.</returns>
+    [HttpGet("Badges")]
+    public async Task<ActionResult<List<BadgeDto>>> GetBadges([FromQuery] string? ids)
+    {
+        var caller = await _access.GetCaller(HttpContext).ConfigureAwait(false);
+        if (caller is null)
+        {
+            return Forbid();
+        }
+
+        var config = Config;
+        var wanted = new List<Guid>();
+        foreach (var text in (ids ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Take(MaxBadgeIds))
+        {
+            if (Guid.TryParse(text, out var id) && !wanted.Contains(id))
+            {
+                wanted.Add(id);
+            }
+        }
+
+        // One library query for all ids: resolving each playlist on its own took a query each (about a quarter of a second).
+        var result = new List<BadgeDto>();
+        foreach (var playlist in _access.FindVisible(wanted, caller.User))
+        {
+            var colors = BadgeColors.Get(config, playlist.Id);
+            result.Add(new BadgeDto { Id = playlist.Id, Count = playlist.LinkedChildren.Length, Color = colors?.Color, TextColor = colors?.TextColor });
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Gets the custom order of the playlist cards of the calling user (always the caller's own).
+    /// </summary>
+    /// <returns>The switch and the playlist ids in the user's order.</returns>
+    [HttpGet("PlaylistOrder")]
+    public async Task<ActionResult<PlaylistOrderDto>> GetPlaylistOrder()
+    {
+        var caller = await _access.GetCaller(HttpContext).ConfigureAwait(false);
+        if (caller is null)
+        {
+            return Forbid();
+        }
+
+        var entry = PlaylistOrders.Get(Config, caller.User.Id);
+        return new PlaylistOrderDto { Enabled = entry?.Enabled ?? false, Order = entry is null ? [] : [.. entry.Order] };
+    }
+
+    /// <summary>
+    /// Sets the switch and/or the order of the calling user. The order is stored for the caller only; ids of playlists the caller
+    /// cannot see are dropped.
+    /// </summary>
+    /// <param name="request">The new values; a missing field stays as it is.</param>
+    /// <returns>What is stored now.</returns>
+    [HttpPost("PlaylistOrder")]
+    public async Task<ActionResult<PlaylistOrderDto>> SetPlaylistOrder([FromBody, Required] PlaylistOrderRequest request)
+    {
+        var caller = await _access.GetCaller(HttpContext).ConfigureAwait(false);
+        if (caller is null)
+        {
+            return Forbid();
+        }
+
+        var config = Config;
+        List<Guid>? order = null;
+        if (request.Order is not null)
+        {
+            var wanted = PlaylistOrders.Normalize(request.Order);
+            var visible = _access.FindVisible(wanted, caller.User).Select(p => p.Id).ToHashSet();
+            order = PlaylistOrders.Normalize(wanted, visible);
+        }
+
+        var changed = PlaylistOrders.Set(config, caller.User.Id, request.Enabled, order);
+        if (PlaylistOrders.PruneUsers(config, _userManager.GetUsers().Select(u => u.Id).ToHashSet()) > 0 || changed)
+        {
+            Plugin.Instance?.SaveConfiguration();
+        }
+
+        var entry = PlaylistOrders.Get(config, caller.User.Id);
+        return new PlaylistOrderDto { Enabled = entry?.Enabled ?? false, Order = entry is null ? [] : [.. entry.Order] };
+    }
+
+    /// <summary>
+    /// Sets or resets the colours (badge and text) of the count badge of a playlist. Allowed for whoever may change its description.
+    /// </summary>
+    /// <param name="playlistId">Playlist id.</param>
+    /// <param name="request">The colours (#RRGGBB), or null / "auto" for the defaults.</param>
+    /// <returns>No content.</returns>
+    [HttpPost("Playlists/{playlistId}/BadgeColor")]
+    public async Task<ActionResult> SetBadgeColor([FromRoute, Required] Guid playlistId, [FromBody, Required] BadgeColorRequest request)
+    {
+        var (access, _, error) = await ResolveAsync(playlistId).ConfigureAwait(false);
+        if (access is null)
+        {
+            return error!;
+        }
+
+        if (!access.CanManage)
+        {
+            return Forbid();
+        }
+
+        string? color = null;
+        if (!string.IsNullOrEmpty(request.Color))
+        {
+            if (!BadgeColors.TryNormalize(request.Color, out var normalized))
+            {
+                return BadRequest("The colour must look like #RRGGBB.");
+            }
+
+            color = normalized;
+        }
+
+        if (!BadgeColors.TryNormalizeText(request.TextColor, out var textColor))
+        {
+            return BadRequest("The text colour must look like #RRGGBB or be \"auto\".");
+        }
+
+        if (BadgeColors.Set(Config, access.Playlist.Id, color, textColor))
+        {
+            Plugin.Instance?.SaveConfiguration();
+        }
+
         return NoContent();
     }
 
@@ -456,6 +594,7 @@ public class PlaylistToolkitController : ControllerBase
         }
 
         var auto = Config.AutoPlaylists.Select(e => e.PlaylistId).ToHashSet();
+        var sameSongs = _content.FindSameSongs(caller.User, track);
         var result = new List<PlaylistTargetDto>();
         foreach (var playlist in _access.GetAllPlaylists())
         {
@@ -464,7 +603,7 @@ public class PlaylistToolkitController : ControllerBase
                 continue;
             }
 
-            var (contains, similar) = _content.Relation(playlist, caller.User, track);
+            var (contains, similar) = PlaylistContentService.Relation(playlist, track.Id, sameSongs);
             result.Add(new PlaylistTargetDto
             {
                 Id = playlist.Id,
@@ -685,6 +824,93 @@ public class PlaylistToolkitController : ControllerBase
     }
 
     /// <summary>
+    /// Keeps the playlist sorted by a column: puts it in order now and again after every change.
+    /// </summary>
+    /// <param name="playlistId">Playlist id.</param>
+    /// <param name="request">Column and direction.</param>
+    /// <returns>The sorting that is now set.</returns>
+    [HttpPost("Playlists/{playlistId}/Sort")]
+    public async Task<ActionResult<PlaylistSortDto>> SetSort([FromRoute, Required] Guid playlistId, [FromBody, Required] PlaylistSortRequest request)
+    {
+        var (access, _, error) = await ResolveAsync(playlistId).ConfigureAwait(false);
+        if (access is null)
+        {
+            return error!;
+        }
+
+        if (!access.CanEditItems)
+        {
+            return Forbid();
+        }
+
+        if (access.AutoKind is not null)
+        {
+            return BadRequest("Automatic playlists cannot be kept sorted.");
+        }
+
+        if (!PlaylistSortRule.TryParseColumn(request.Column, out var column))
+        {
+            return BadRequest("The column must be title, artist, album or duration.");
+        }
+
+        var count = await _sorter.SetAsync(access.Playlist, column, request.Descending).ConfigureAwait(false);
+        var info = ToSort(access.Playlist.Id)!;
+        info.Count = count;
+        return info;
+    }
+
+    /// <summary>
+    /// Stops keeping the playlist sorted. The order stays as it is.
+    /// </summary>
+    /// <param name="playlistId">Playlist id.</param>
+    /// <returns>No content.</returns>
+    [HttpDelete("Playlists/{playlistId}/Sort")]
+    public async Task<ActionResult> StopSort([FromRoute, Required] Guid playlistId)
+    {
+        var (access, _, error) = await ResolveAsync(playlistId).ConfigureAwait(false);
+        if (access is null)
+        {
+            return error!;
+        }
+
+        if (!access.CanEditItems)
+        {
+            return Forbid();
+        }
+
+        await _sorter.DisableAsync(access.Playlist.Id).ConfigureAwait(false);
+        return NoContent();
+    }
+
+    /// <summary>
+    /// Restores the order from before the sorting was switched on and stops the sorting.
+    /// </summary>
+    /// <param name="playlistId">Playlist id.</param>
+    /// <returns>No content; 404 when there is nothing to undo.</returns>
+    [HttpPost("Playlists/{playlistId}/Sort/Undo")]
+    public async Task<ActionResult> UndoSort([FromRoute, Required] Guid playlistId)
+    {
+        var (access, _, error) = await ResolveAsync(playlistId).ConfigureAwait(false);
+        if (access is null)
+        {
+            return error!;
+        }
+
+        if (!access.CanEditItems)
+        {
+            return Forbid();
+        }
+
+        return await _sorter.UndoAsync(access.Playlist).ConfigureAwait(false) ? NoContent() : NotFound("Nothing to undo");
+    }
+
+    private static PlaylistSortDto? ToSort(Guid playlistId)
+    {
+        var entry = PlaylistSorts.Get(Config, playlistId);
+        return entry is null ? null : new PlaylistSortDto { Column = entry.Column, Descending = entry.Descending, CanUndo = entry.PreviousOrder.Count > 0 };
+    }
+
+    /// <summary>
     /// Computes a smart shuffle order: no artist twice in a row, recently played tracks last.
     /// </summary>
     /// <param name="playlistId">Playlist id.</param>
@@ -850,6 +1076,7 @@ public class PlaylistToolkitController : ControllerBase
         if (target is not null)
         {
             await _playlistManager.AddItemToPlaylistAsync(target.Playlist.Id, ids, null, caller.User.Id).ConfigureAwait(false);
+            await _sorter.ReapplyAsync(target.Playlist.Id).ConfigureAwait(false);
             result.PlaylistId = target.Playlist.Id;
         }
         else
@@ -964,7 +1191,9 @@ public class PlaylistToolkitController : ControllerBase
             CanManage = access.CanManage,
             CanShare = access.CanShare,
             AutoKind = access.AutoKind?.ToString(),
-            IsAutoSubject = access.IsAutoSubject
+            IsAutoSubject = access.IsAutoSubject,
+            HiddenFromStock = access.HiddenFromStock,
+            Sort = access.AutoKind is null ? ToSort(playlist.Id) : null
         };
 
         if (access.CanShare)

@@ -8,6 +8,7 @@ other normal users and the administrator. Run after setup.py:
 """
 import collections
 import datetime
+import json
 import subprocess
 import sys
 import tempfile
@@ -558,6 +559,131 @@ def coexistence(admin, alice, anon, settings, small):
     print("SKIP  CX2 (needs the Dislike plugin with review lists, part B; not implemented)")
 
 
+def playlist_order(alice, bob, carol, anon, small):
+    """The custom order of the playlist cards: stored per user, only for the caller, only visible playlists."""
+    url = "/PlaylistToolkit/PlaylistOrder"
+    check("playlist order needs a login", anon.get(url).status == 401 and anon.post(url, {"Enabled": True}).status == 401)
+    saved = alice.get(url).json()
+    ids = [create_playlist(alice, f"T-Order-{n}", [small[n]["Id"]]) for n in range(3)]
+    bobs = create_playlist(bob, "T-Order-Bob", [small[3]["Id"]])
+    try:
+        fresh = carol.get(url)
+        check("a user who never set an order gets it switched off and empty", fresh.status == 200 and fresh.json() == {"Enabled": False, "Order": []}, fresh.text()[:120])
+        order = [ids[2], ids[0], ids[1]]
+        resp = alice.post(url, {"Enabled": True, "Order": order})
+        check("a user stores the switch and the order", resp.status == 200 and resp.json()["Enabled"] and [nodash(i) for i in resp.json()["Order"]] == [nodash(i) for i in order], resp.text()[:200])
+        again = alice.get(url).json()
+        check("the stored order comes back as stored", again["Enabled"] and [nodash(i) for i in again["Order"]] == [nodash(i) for i in order])
+        check("another user's order is not changed by it", carol.get(url).json() == {"Enabled": False, "Order": []} and bob.get(url).json() == {"Enabled": False, "Order": []})
+        # bob names alice's private playlists: they are not his to see, so they are not kept; his own one is.
+        resp = bob.post(url, {"Enabled": True, "Order": [ids[1], bobs, ids[0]]})
+        got = [nodash(i) for i in resp.json()["Order"]] if resp.status == 200 else None
+        check("a user cannot put playlists into the order that he cannot see", got == [nodash(bobs)], str(got))
+        check("a user's write never touches the order of another user", [nodash(i) for i in alice.get(url).json()["Order"]] == [nodash(i) for i in order])
+        alice.post(f"/PlaylistToolkit/Playlists/{ids[0]}/Sharing", {"Shares": [{"UserId": carol.user_id, "CanEdit": False}]})
+        resp = carol.post(url, {"Order": [ids[0], ids[0], "00000000-0000-0000-0000-000000000000", bobs]})
+        got = [nodash(i) for i in resp.json()["Order"]] if resp.status == 200 else None
+        check("playlists shared with the user count; duplicates, empty ids and private ones of others are dropped", got == [nodash(ids[0])], str(got))
+        check("an order alone leaves the switch as it was", carol.get(url).json()["Enabled"] is False)
+        resp = alice.post(url, {"Enabled": False})
+        check("the switch alone keeps the order", resp.status == 200 and not resp.json()["Enabled"] and len(resp.json()["Order"]) == 3, resp.text()[:200])
+        check("a body that is not a valid order is rejected", alice.post(url, {"Order": ["not-a-guid"]}).status == 400)
+        check("an empty body changes nothing", alice.post(url, {}).json()["Order"] == resp.json()["Order"])
+    finally:
+        alice.post(url, {"Enabled": saved["Enabled"], "Order": saved["Order"]})
+        carol.post(url, {"Enabled": False, "Order": []})
+        bob.post(url, {"Enabled": False, "Order": []})
+        delete_test_playlists([alice, bob])
+
+
+def playlist_sorted(admin, alice, bob, small):
+    """A playlist kept sorted: set, new tracks sorted in from the stock API, undo, stop, rights."""
+    ids = [t["Id"] for t in small[:12]]
+    pid = create_playlist(alice, "T-Sorted", ids)
+    base = f"/PlaylistToolkit/Playlists/{pid}"
+
+    def names():
+        return [row["Name"] for row in alice.get(f"{base}/Items").json()["Items"]]
+
+    def ordered(values):
+        return all(a.casefold() <= b.casefold() for a, b in zip(values, values[1:]))
+
+    try:
+        before = names()
+        check("SO1 a playlist is not kept sorted at first", alice.get(base).json().get("Sort") is None)
+        check("SO2 an unknown column is refused", alice.post(f"{base}/Sort", {"Column": "index", "Descending": False}).status == 400)
+        check("SO3 a user without the right cannot set it", bob.post(f"{base}/Sort", {"Column": "title", "Descending": False}).status in (403, 404))
+        started = time.time()
+        resp = alice.post(f"{base}/Sort", {"Column": "title", "Descending": False})
+        check("SO4 setting the sort answers with the sort and the count", resp.status == 200 and resp.json().get("Column") == "title" and resp.json().get("Count") == 12, resp.text()[:200])
+        after = names()
+        check("SO5 the playlist is in order at once (%.2f s)" % (time.time() - started), sorted(before, key=str.casefold) == after or ordered(after), str(after[:4]))
+        extra = [t["Id"] for t in small[12:15]]
+        add = alice.post("/Playlists/" + pid + "/Items", params={"Ids": ",".join(extra), "UserId": alice.user_id})
+        check("SO6 tracks added through the stock API are accepted", add.status in (200, 204), str(add.status))
+        check("SO7 they are sorted in after a short while", wait_until(lambda: len(names()) == 15 and ordered(names()), timeout=20), str(names()))
+        check("SO8 the page info carries the sort", alice.get(base).json()["Sort"]["Column"] == "title" and alice.get(base).json()["Sort"]["CanUndo"] is True)
+        # SO14/SO15: the plugin's own add paths sort before the answer goes back (no waiting for the worker).
+        have = {r["Id"] for r in alice.get(f"{base}/Items").json()["Items"]}
+        spare = sorted([t for t in small if t["Id"] not in have], key=lambda t: t["Name"].casefold())
+        low = spare[0]
+        added = alice.post(f"{base}/Items", {"Ids": [low["Id"]]})
+        now = names()
+        check("SO14 a track added through the plugin is in its place when the answer comes", added.status == 200 and ordered(now) and len(now) == 16 and now.index(low["Name"]) < len(now) - 1, str(now[:4]))
+        low2 = spare[1]
+        m3u = "#EXTM3U\n#EXTINF:3,x - " + low2["Name"] + "\n" + low2["Path"] + "\n"
+        imported = alice.post("/PlaylistToolkit/Import", {"PlaylistId": pid, "Content": m3u})
+        now = names()
+        check("SO15 an import into the playlist is in its place when the answer comes", imported.status == 200 and ordered(now) and len(now) == 17, f"{imported.status} {now[:4]}")
+        resp = alice.post(f"{base}/Sort/Undo")
+        restored = names()
+        check("SO9 undo restores the order from before (new tracks at the end) and stops the sorting",
+              resp.status == 204 and restored[:12] == before and alice.get(base).json().get("Sort") is None, str(restored))
+        check("SO10 a second undo has nothing to do", alice.post(f"{base}/Sort/Undo").status == 404)
+        alice.post(f"{base}/Sort", {"Column": "duration", "Descending": True})
+        resp = alice.delete(f"{base}/Sort")
+        check("SO11 stopping keeps the order and drops the setting", resp.status == 204 and alice.get(base).json().get("Sort") is None)
+        auto = alice.get("/PlaylistToolkit/AutoPlaylists").json().get("Favorites", {}).get("PlaylistId")
+        if auto:
+            check("SO12 a favourites playlist cannot be kept sorted", alice.post(f"/PlaylistToolkit/Playlists/{auto}/Sort", {"Column": "title", "Descending": False}).status in (400, 403))
+        alice.post(f"{base}/Sort", {"Column": "title", "Descending": False})
+        alice.delete(f"/Items/{pid}")
+        dropped = wait_until(lambda: pid.replace("-", "") not in json.dumps(admin.get(f"/Plugins/{PLUGIN_ID}/Configuration").json().get("PlaylistSorts", [])).replace("-", ""), timeout=10)
+        check("SO13 the setting of a deleted playlist is dropped", dropped)
+    finally:
+        delete_test_playlists([alice, bob])
+
+
+def endless_preferences(alice, bob):
+    """The endless switch (and the articles switch) live in the display preferences of the server (id playlisttoolkit), per user."""
+    def prefs(client):
+        return client.get("/DisplayPreferences/playlisttoolkit", params={"userId": client.user_id, "client": "playlisttoolkit"}).json()
+
+    def save(client, body):
+        return client.post("/DisplayPreferences/playlisttoolkit", body=body, params={"userId": client.user_id, "client": "playlisttoolkit"})
+
+    original = prefs(alice)
+    try:
+        body = prefs(alice)
+        body.setdefault("CustomPrefs", {})["endless"] = "false"
+        body["CustomPrefs"]["articlesAfter"] = "false"
+        check("EN1 the endless switch is saved on the server", save(alice, body).status == 204)
+        # a second session of the same user (another browser or origin) reads the same value
+        again = prefs(alice)
+        check("EN2 a fresh read (another browser) sees endless off and articles off",
+              again["CustomPrefs"].get("endless") == "false" and again["CustomPrefs"].get("articlesAfter") == "false", str(again["CustomPrefs"]))
+        # saving one key from a fresh read keeps the other (what the client does)
+        fresh = prefs(alice)
+        fresh["CustomPrefs"]["endless"] = "true"
+        save(alice, fresh)
+        after = prefs(alice)
+        check("EN3 changing endless keeps the articles value", after["CustomPrefs"].get("endless") == "true" and after["CustomPrefs"].get("articlesAfter") == "false")
+        other = prefs(bob)["CustomPrefs"]
+        check("EN4 the value belongs to the user", other.get("endless") != "false" and other.get("articlesAfter") != "false", str(other))
+    finally:
+        save(alice, original)
+
+
 def main():
     alice, bob, carol, dave, admin = (jf.login(n) for n in ("alice", "bob", "carol", "dave", "testadmin"))
     anon = jf.Client()
@@ -811,6 +937,73 @@ def main():
           dave.post(f"/PlaylistToolkit/Playlists/{aid}/Description", {"Overview": "x"}).status == 403
           and dave.post(f"/PlaylistToolkit/Playlists/{aid}/Sharing", {"Shares": []}).status == 403)
 
+    # Drag and drop in the table sends one move per drop: a few long moves in both directions, by the owner and by an
+    # editor in turn, must leave exactly the order a list move gives; a fresh read shows the stored order.
+    spare = [i for i in small if i["Name"] != "Amber Song 11"]
+    dnd_ids = [i["Id"] for i in spare[:8]]
+    dnd_pid = create_playlist(alice, "T-DragDrop", dnd_ids)
+    alice.post(f"/PlaylistToolkit/Playlists/{dnd_pid}/Sharing", {"Shares": [{"UserId": dave.user_id, "CanEdit": True}]})
+    expected = list(dnd_ids)
+    for client, source, target in [(alice, 6, 1), (dave, 0, 7), (alice, 3, 4), (dave, 5, 0), (alice, 2, 2)]:
+        rows = client.get(f"/PlaylistToolkit/Playlists/{dnd_pid}/Items").json()["Items"]
+        entry = rows[source]["PlaylistItemId"]
+        resp = client.post(f"/PlaylistToolkit/Playlists/{dnd_pid}/Items/{entry}/Move/{target}")
+        expected.insert(target, expected.pop(source))
+        check(f"move {source} -> {target} by {client.name}", resp.status == 204, f"status {resp.status}")
+    check("repeated moves leave the order of a list move", [r["Id"] for r in alice.get(f"/PlaylistToolkit/Playlists/{dnd_pid}/Items").json()["Items"]] == expected
+          and [r["Index"] for r in alice.get(f"/PlaylistToolkit/Playlists/{dnd_pid}/Items").json()["Items"]] == list(range(8)))
+    listen_only = alice.post(f"/PlaylistToolkit/Playlists/{dnd_pid}/Sharing", {"Shares": [{"UserId": bob.user_id, "CanEdit": False}]})
+    entry = alice.get(f"/PlaylistToolkit/Playlists/{dnd_pid}/Items").json()["Items"][0]["PlaylistItemId"]
+    check("listen-only user cannot move (403), a stranger gets 404",
+          bob.post(f"/PlaylistToolkit/Playlists/{dnd_pid}/Items/{entry}/Move/3").status == 403
+          and carol.post(f"/PlaylistToolkit/Playlists/{dnd_pid}/Items/{entry}/Move/3").status == 404, f"share {listen_only.status}")
+
+    # "Move the song at position 18 to position 5" (the UI counts from 1, the server from 0).
+    long_ids = [i["Id"] for i in spare[8:28]]
+    long_pid = create_playlist(alice, "T-Position", long_ids)
+    long_rows = alice.get(f"/PlaylistToolkit/Playlists/{long_pid}/Items").json()["Items"]
+    entry = long_rows[17]["PlaylistItemId"]
+    resp = alice.post(f"/PlaylistToolkit/Playlists/{long_pid}/Items/{entry}/Move/4")
+    expected = list(long_ids)
+    expected.insert(4, expected.pop(17))
+    after = alice.get(f"/PlaylistToolkit/Playlists/{long_pid}/Items").json()["Items"]
+    check("move entry from position 18 to position 5", resp.status == 204 and [r["Id"] for r in after] == expected and after[4]["Id"] == long_ids[17]
+          and [r["Index"] for r in after] == list(range(20)), f"status {resp.status}")
+    resp = alice.post(f"/PlaylistToolkit/Playlists/{long_pid}/Items/{entry}/Move/17")
+    after = alice.get(f"/PlaylistToolkit/Playlists/{long_pid}/Items").json()["Items"]
+    check("move it back from position 5 to position 18", resp.status == 204 and [r["Id"] for r in after] == long_ids)
+
+    # Count badge on playlist cards and its colours: one request for many playlists, rights as for the description.
+    alice.post(f"/PlaylistToolkit/Playlists/{long_pid}/Sharing", {"Shares": [{"UserId": dave.user_id, "CanEdit": True}, {"UserId": bob.user_id, "CanEdit": False}]})
+    badge_url = "/PlaylistToolkit/Badges"
+    seen = alice.get(badge_url, params={"ids": f"{long_pid},{dnd_pid},{long_pid},not-an-id"}).json()
+    check("badges: exact counts, each playlist once, no colours yet", sorted((b["Id"].replace("-", ""), b["Count"]) for b in seen) == sorted([(long_pid, 20), (dnd_pid, 8)])
+          and all(b.get("Color") is None and b.get("TextColor") is None for b in seen), str(seen)[:200])
+    check("badges: a playlist the caller cannot see is left out", carol.get(badge_url, params={"ids": long_pid}).json() == []
+          and [b["Count"] for b in bob.get(badge_url, params={"ids": long_pid}).json()] == [20])
+    auto_state = alice.get("/PlaylistToolkit/AutoPlaylists").json()
+    check("badges: the automatic playlists get a count as well", [b["Count"] for b in alice.get(badge_url, params={"ids": auto_state["Favorites"]["PlaylistId"]}).json()] == [auto_state["Favorites"]["ItemCount"]], str(auto_state)[:200])
+    colour_url = f"/PlaylistToolkit/Playlists/{long_pid}/BadgeColor"
+    check("badge colour: owner sets badge and text colour (stored in capitals)", alice.post(colour_url, {"Color": "#1e88e5", "TextColor": "#ffffff"}).status == 204)
+    shown = bob.get(badge_url, params={"ids": long_pid}).json()[0]
+    check("badge colour: everyone who sees the playlist gets it", shown["Color"] == "#1E88E5" and shown["TextColor"] == "#FFFFFF", str(shown))
+    check("badge colour: text colour 'auto' goes back to automatic", alice.post(colour_url, {"Color": "#1E88E5", "TextColor": "auto"}).status == 204
+          and bob.get(badge_url, params={"ids": long_pid}).json()[0].get("TextColor") is None)
+    check("badge colour: listen-only 403, editor 403 (setting off), stranger 404",
+          bob.post(colour_url, {"Color": "#000000"}).status == 403 and dave.post(colour_url, {"Color": "#000000"}).status == 403
+          and carol.post(colour_url, {"Color": "#000000"}).status == 404)
+    check("badge colour: administrator may set it", admin.post(colour_url, {"Color": "#2E7D32", "TextColor": "#000000"}).status == 204
+          and alice.get(badge_url, params={"ids": long_pid}).json()[0]["Color"] == "#2E7D32")
+    refused = [alice.post(colour_url, {"Color": value}).status for value in ["red", "#12345", "#1234567", "#GGGGGG", "1E88E5", "#1E88E5;x", "#１２３４５６"]]
+    refused += [alice.post(colour_url, {"Color": "#1E88E5", "TextColor": value}).status for value in ["white", "#FFF", "#12345G"]]
+    check("badge colour: anything but #RRGGBB (or auto for the text) is refused with 400", refused == [400] * len(refused), str(refused))
+    check("badge colour: a refused request changes nothing", alice.get(badge_url, params={"ids": long_pid}).json()[0]["Color"] == "#2E7D32")
+    check("badge colour: reset to default removes both colours", alice.post(colour_url, {"Color": None, "TextColor": "auto"}).status == 204
+          and alice.get(badge_url, params={"ids": long_pid}).json()[0].get("Color") is None)
+    alice.post(colour_url, {"Color": "#6A1B9A"})
+    alice.delete(f"/Items/{long_pid}")
+    check("badge colour: a deleted playlist leaves no badge", alice.get(badge_url, params={"ids": long_pid}).json() == [])
+
     # ---------------------------------------------------------------- image removal
     check("owner removes the image", alice.delete(f"/PlaylistToolkit/Playlists/{pid}/Image").status == 204)
 
@@ -1036,6 +1229,9 @@ def main():
           and bob.post(f"/PlaylistToolkit/Playlists/{pid}/Sharing", {"Shares": []}).status == 403
           and bob.post(f"/PlaylistToolkit/Playlists/{pid}/Items", {"Ids": [small[40]["Id"]]}).status == 403)
 
+    endless_preferences(alice, bob)
+    playlist_order(alice, bob, carol, anon, small)
+    playlist_sorted(admin, alice, bob, small)
     artist_sorting(admin, alice)
     marks_during_playback(alice, small)
     membership(admin, alice, bob, small)

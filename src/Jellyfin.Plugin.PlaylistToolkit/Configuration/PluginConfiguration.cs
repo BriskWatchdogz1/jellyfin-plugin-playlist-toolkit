@@ -39,6 +39,12 @@ public class PluginConfiguration : BasePluginConfiguration
     public int MaxQueueSize { get; set; } = 200;
 
     /// <summary>
+    /// Gets or sets the milliseconds the queue page waits between "play next" and the skip when it replays a song on a player of
+    /// another device (a TV app): the app takes the two commands one after the other, and the insert must be through before the skip.
+    /// </summary>
+    public int RemoteSkipDelayMs { get; set; } = 1000;
+
+    /// <summary>
     /// Gets or sets the number of hours a track counts as "recently played" for smart shuffle.
     /// </summary>
     public int SmartShuffleRecentHours { get; set; } = 72;
@@ -122,6 +128,32 @@ public class PluginConfiguration : BasePluginConfiguration
 #pragma warning restore CA2227
 
     /// <summary>
+    /// Gets or sets the colours of the count badges on playlist cards (only playlists with a chosen colour). State, not a setting.
+    /// </summary>
+#pragma warning disable CA2227 // XML serialisation needs a setter
+    public List<BadgeColorEntry> BadgeColors { get; set; } = [];
+#pragma warning restore CA2227
+
+    /// <summary>
+    /// Gets or sets the custom order of the playlist cards, one entry per user who set one. State, not a setting.
+    /// </summary>
+#pragma warning disable CA2227 // XML serialisation needs a setter
+    public List<PlaylistOrderEntry> PlaylistOrders { get; set; } = [];
+#pragma warning restore CA2227
+
+    /// <summary>
+    /// Gets or sets the playlists that are kept sorted (one entry each). State, not a setting.
+    /// </summary>
+#pragma warning disable CA2227 // XML serialisation needs a setter
+    public List<PlaylistSortEntry> PlaylistSorts { get; set; } = [];
+#pragma warning restore CA2227
+
+    /// <summary>
+    /// Gets or sets the milliseconds to wait after the last change of a sorted playlist before it is put in order again (0 to 10000).
+    /// </summary>
+    public int PlaylistSortDelayMs { get; set; } = 1500;
+
+    /// <summary>
     /// Gets the configured name of an automatic playlist.
     /// </summary>
     /// <param name="kind">Kind.</param>
@@ -147,4 +179,56 @@ public class PluginConfiguration : BasePluginConfiguration
     {
         return kind == AutoPlaylistKind.Favorites ? EnableFavoritesPlaylist : EnableDislikesPlaylist;
     }
+}
+
+/// <summary>
+/// The badge colour of one playlist. It is serialised with the plugin configuration, hence the public setters.
+/// </summary>
+public class BadgeColorEntry
+{
+    /// <summary>Gets or sets the playlist id.</summary>
+    public System.Guid PlaylistId { get; set; }
+
+    /// <summary>Gets or sets the badge colour as #RRGGBB; null is the default (blue).</summary>
+    public string? Color { get; set; }
+
+    /// <summary>Gets or sets the text colour as #RRGGBB; null is automatic (black or white by contrast).</summary>
+    public string? TextColor { get; set; }
+}
+
+/// <summary>
+/// The custom order of the playlist cards of one user. It is serialised with the plugin configuration, hence the public setters.
+/// </summary>
+public class PlaylistOrderEntry
+{
+    /// <summary>Gets or sets the user the order belongs to.</summary>
+    public System.Guid UserId { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether the user shows the cards in the custom order.</summary>
+    public bool Enabled { get; set; }
+
+    /// <summary>Gets or sets the playlist ids in the order the user wants them.</summary>
+#pragma warning disable CA2227 // XML serialisation needs a setter
+    public List<System.Guid> Order { get; set; } = [];
+#pragma warning restore CA2227
+}
+
+/// <summary>
+/// A playlist that is kept sorted. It is serialised with the plugin configuration, hence the public setters.
+/// </summary>
+public class PlaylistSortEntry
+{
+    /// <summary>Gets or sets the playlist id.</summary>
+    public System.Guid PlaylistId { get; set; }
+
+    /// <summary>Gets or sets the column (title, artist, album, duration).</summary>
+    public string Column { get; set; } = "title";
+
+    /// <summary>Gets or sets a value indicating whether the order is descending.</summary>
+    public bool Descending { get; set; }
+
+    /// <summary>Gets or sets the item ids in the order before the sort was switched on (for undo); empty when there is none.</summary>
+#pragma warning disable CA2227 // XML serialisation needs a setter
+    public List<System.Guid> PreviousOrder { get; set; } = [];
+#pragma warning restore CA2227
 }

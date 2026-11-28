@@ -20,6 +20,9 @@ public class ClientConfigDto
     /// <summary>Gets or sets the number of tracks the client hands to the player per request.</summary>
     public int MaxQueueSize { get; set; }
 
+    /// <summary>Gets or sets the milliseconds between "play next" and the skip on a player of another device.</summary>
+    public int RemoteSkipDelayMs { get; set; }
+
     /// <summary>Gets or sets a value indicating whether the caller is a server administrator.</summary>
     public bool IsAdministrator { get; set; }
 
@@ -95,6 +98,9 @@ public class PlaylistInfoDto
     /// <summary>Gets or sets a value indicating whether the caller may change sharing.</summary>
     public bool CanShare { get; set; }
 
+    /// <summary>Gets or sets a value indicating whether Jellyfin hides the playlist from the caller (an administrator who reaches a private playlist of another user only through the plugin).</summary>
+    public bool HiddenFromStock { get; set; }
+
     /// <summary>Gets or sets the kind (Favorites, Dislikes) when this is an automatic playlist, else null.</summary>
     public string? AutoKind { get; set; }
 
@@ -103,6 +109,35 @@ public class PlaylistInfoDto
 
     /// <summary>Gets or sets the shares. Only filled for callers that may change sharing.</summary>
     public List<ShareDto> Shares { get; set; } = [];
+
+    /// <summary>Gets or sets the sorting the playlist is kept in; null when it is not kept sorted.</summary>
+    public PlaylistSortDto? Sort { get; set; }
+}
+
+/// <summary>The sorting a playlist is kept in.</summary>
+public class PlaylistSortDto
+{
+    /// <summary>Gets or sets the column (title, artist, album, duration).</summary>
+    public string Column { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets a value indicating whether the order is descending.</summary>
+    public bool Descending { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether the order from before can be restored.</summary>
+    public bool CanUndo { get; set; }
+
+    /// <summary>Gets or sets the number of entries that were put in order (only in the answer of the call that sets the sorting).</summary>
+    public int Count { get; set; }
+}
+
+/// <summary>Request to keep a playlist sorted.</summary>
+public class PlaylistSortRequest
+{
+    /// <summary>Gets or sets the column (title, artist, album, duration).</summary>
+    public string? Column { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether the order is descending.</summary>
+    public bool Descending { get; set; }
 }
 
 /// <summary>One playlist in the administrator's list of all playlists.</summary>
@@ -197,6 +232,32 @@ public class DescriptionRequest
 {
     /// <summary>Gets or sets the description.</summary>
     public string? Overview { get; set; }
+}
+
+/// <summary>Request to set or reset the badge colours of a playlist.</summary>
+public class BadgeColorRequest
+{
+    /// <summary>Gets or sets the badge colour as #RRGGBB; null or empty goes back to the default.</summary>
+    public string? Color { get; set; }
+
+    /// <summary>Gets or sets the text colour as #RRGGBB, or "auto" (also null or empty) for black or white by contrast.</summary>
+    public string? TextColor { get; set; }
+}
+
+/// <summary>What a playlist card shows: the number of entries and the badge colour.</summary>
+public class BadgeDto
+{
+    /// <summary>Gets or sets the playlist id.</summary>
+    public Guid Id { get; set; }
+
+    /// <summary>Gets or sets the total number of entries of the playlist.</summary>
+    public int Count { get; set; }
+
+    /// <summary>Gets or sets the badge colour as #RRGGBB, null for the default.</summary>
+    public string? Color { get; set; }
+
+    /// <summary>Gets or sets the text colour as #RRGGBB, null for automatic.</summary>
+    public string? TextColor { get; set; }
 }
 
 /// <summary>Request to replace the sharing settings.</summary>
@@ -400,4 +461,24 @@ public class MembershipResultDto
 
     /// <summary>Gets or sets the playlists that were refused or failed.</summary>
     public List<Guid> Failed { get; set; } = [];
+}
+
+/// <summary>The custom order of the playlist cards of the calling user.</summary>
+public class PlaylistOrderDto
+{
+    /// <summary>Gets or sets a value indicating whether the custom order is switched on.</summary>
+    public bool Enabled { get; set; }
+
+    /// <summary>Gets or sets the playlist ids in the user's order.</summary>
+    public List<Guid> Order { get; set; } = [];
+}
+
+/// <summary>Request to change the custom order of the calling user; a field that is missing stays as it is.</summary>
+public class PlaylistOrderRequest
+{
+    /// <summary>Gets or sets whether the custom order is switched on.</summary>
+    public bool? Enabled { get; set; }
+
+    /// <summary>Gets or sets the playlist ids in the wanted order.</summary>
+    public List<Guid>? Order { get; set; }
 }

@@ -3,6 +3,7 @@
 
 Three sets:
   small/  a handful of artists and albums, including one song that exists on an album and as a single
+  long/   6 songs of 90 s for the remote-control tests
   bulk/   BULK_TRACKS tracks (default 2500) for the long-playlist tests
   music-private/  a few tracks for a second library that one test user may not access
 """
@@ -17,6 +18,7 @@ PRIVATE_ROOT = pathlib.Path(__file__).resolve().parent / "music-private"  # a se
 BULK_TRACKS = int(os.environ.get("BULK_TRACKS", "2500"))
 BULK_ARTISTS = int(os.environ.get("BULK_ARTISTS", "300"))
 DURATIONS = [2, 3, 4, 5, 6]
+LONG_SECONDS = 90
 
 
 def base_file(seconds: int) -> pathlib.Path:
@@ -78,6 +80,15 @@ def article_set():
     return tracks
 
 
+def long_set():
+    """A few songs of 90 s: the remote-control tests need songs that outlast the commands (the others are 2 to 6 s long)."""
+    tracks = []
+    for n in range(1, 7):
+        title = f"Long Song {n}"
+        tracks.append((ROOT / "long" / "Long Player" / "Long Album" / f"{n:02d} - {title}.opus", title, "Long Player", "Long Album", n, LONG_SECONDS))
+    return tracks
+
+
 def bulk_set():
     tracks = []
     for i in range(BULK_TRACKS):
@@ -91,9 +102,9 @@ def bulk_set():
 
 
 def main():
-    for seconds in DURATIONS:
+    for seconds in DURATIONS + [LONG_SECONDS]:
         base_file(seconds)
-    tracks = small_set() + bulk_set() + private_set() + article_set()
+    tracks = small_set() + bulk_set() + private_set() + article_set() + long_set()
     with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
         list(pool.map(make, tracks))
     print(f"{len(tracks)} tracks under {ROOT} and {PRIVATE_ROOT}")
