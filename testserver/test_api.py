@@ -526,6 +526,33 @@ def marks_during_playback(alice, small):
             set_dislike(alice, i, False)
 
 
+def play_count_race(alice, bulk):
+    """PC1: a progress report handled together with the start report does not wipe the play count increment (Jellyfin 12.4 does that; the plugin writes it back)."""
+    import threading
+    songs = [i["Id"] for i in bulk[300:340]]
+    def count(i):
+        return alice.get(f"/Users/{alice.user_id}/Items/{i}").json()["UserData"].get("PlayCount", 0)
+    def start(i):
+        alice.post("/Sessions/Playing", {"ItemId": i, "PositionTicks": 0, "CanSeek": True, "PlayMethod": "DirectPlay"})
+    def progress(i):
+        alice.post("/Sessions/Playing/Progress", {"ItemId": i, "PositionTicks": 0, "IsPaused": False, "PlayMethod": "DirectPlay"})
+    before = {i: count(i) for i in songs}
+    for i in songs:
+        threads = [threading.Thread(target=start, args=(i,)), threading.Thread(target=progress, args=(i,))]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+    def settled():
+        return all(count(i) == before[i] + 1 for i in songs)
+    ok = wait_until(settled, timeout=10)
+    wrong = {i: (before[i], count(i)) for i in songs if count(i) != before[i] + 1}
+    for i in songs:
+        alice.post("/Sessions/Playing/Stopped", {"ItemId": i, "PositionTicks": 30000000})
+    time.sleep(0.8)
+    after_stop = [i for i in songs if count(i) != before[i] + 1]
+    check(f"PC1 {len(songs)} songs started together with a progress report all end with the play count raised by exactly 1", ok and not wrong, str(wrong))
+    check("PC2 the stop reports afterwards change no play count", not after_stop, str(after_stop))
+
+
 def coexistence(admin, alice, anon, settings, small):
     """CX1 to CX3: needs the Dislike plugin next to this one (DISLIKE_BUILD=... ./testserver/deploy.sh)."""
     present = alice.get("/Dislike/Config").status == 200
@@ -1234,6 +1261,7 @@ def main():
     playlist_sorted(admin, alice, bob, small)
     artist_sorting(admin, alice)
     marks_during_playback(alice, small)
+    play_count_race(alice, bulk)
     membership(admin, alice, bob, small)
     automatic_playlists(admin, alice, bob, dave, settings, small, bulk)
     coexistence(admin, alice, anon, settings, small)

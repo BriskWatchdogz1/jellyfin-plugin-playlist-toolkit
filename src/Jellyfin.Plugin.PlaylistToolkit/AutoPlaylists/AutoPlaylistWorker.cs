@@ -34,6 +34,7 @@ public sealed class AutoPlaylistWorker : IHostedService, IDisposable
     private readonly IServiceProvider _services;
     private readonly ConcurrentDictionary<(Guid User, Guid Item), MarkIntent> _intents = new();
     private const int MaxIntents = 20000;
+    private readonly PlayCountGuard _playCounts = new();
     private readonly Channel<Guid> _queue = Channel.CreateUnbounded<Guid>(new UnboundedChannelOptions { SingleReader = true });
     private CancellationTokenSource? _cts;
     private Task? _loop;
@@ -150,11 +151,11 @@ public sealed class AutoPlaylistWorker : IHostedService, IDisposable
     /// different marks, the remembered ones are written back.
     /// </summary>
     /// <param name="e">The saved user data.</param>
-    private void GuardMarks(UserDataSaveEventArgs e)
+    private MarkIntent? GuardMarks(UserDataSaveEventArgs e)
     {
         if (e.Item is not Audio)
         {
-            return;
+            return null;
         }
 
         var key = (e.UserId, e.Item.Id);
@@ -167,41 +168,59 @@ public sealed class AutoPlaylistWorker : IHostedService, IDisposable
             }
 
             _intents[key] = saved;
-            return;
+            return null;
         }
 
         if (e.SaveReason is not (UserDataSaveReason.PlaybackStart or UserDataSaveReason.PlaybackProgress or UserDataSaveReason.PlaybackFinished)
             || !_intents.TryGetValue(key, out var intent))
         {
-            return;
+            return null;
         }
 
         if (DateTime.UtcNow - intent.At > MarkIntent.MaxAge)
         {
             _intents.TryRemove(key, out _);
-            return;
+            return null;
         }
 
-        if (intent.Matches(saved))
+        return intent.Matches(saved) ? null : intent;
+    }
+
+    /// <summary>
+    /// Repairs what a playback report wipes: heart and rating (see <see cref="GuardMarks"/>) and the play count that
+    /// the start report of the song just raised (Jellyfin 12.4: a progress or stop report handled at the same moment
+    /// saves the old snapshot). Both repairs of one save run as one write, so they cannot undo each other.
+    /// </summary>
+    /// <param name="e">The saved user data.</param>
+    private void GuardReports(UserDataSaveEventArgs e)
+    {
+        var marks = GuardMarks(e);
+        int? count = e.Item is Audio
+            ? _playCounts.Observe(e.UserId, e.Item.Id, e.SaveReason, e.UserData.PlayCount, DateTime.UtcNow)
+            : null;
+        if (marks is null && count is null)
         {
             return;
         }
 
+        var userId = e.UserId;
+        var item = e.Item;
+        var lost = e.UserData.PlayCount;
         _ = Task.Run(async () =>
         {
             try
             {
                 await Task.Delay(150).ConfigureAwait(false);
-                RestoreMarks(key.Item1, e.Item, intent);
+                RestoreAfterReport(userId, item, marks, count, lost);
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Marks of a song could not be restored after a playback report");
+                _logger.LogWarning(ex, "Marks or play count of a song could not be restored after a playback report");
             }
         });
     }
 
-    private void RestoreMarks(Guid userId, BaseItem item, MarkIntent intent)
+    private void RestoreAfterReport(Guid userId, BaseItem item, MarkIntent? intent, int? count, int lost)
     {
         var user = _services.GetService<IUserManager>()?.GetUserById(userId);
         if (user is null)
@@ -210,15 +229,41 @@ public sealed class AutoPlaylistWorker : IHostedService, IDisposable
         }
 
         var data = _userDataManager.GetUserData(user, item);
-        if (data is null || intent.Matches(new MarkIntent(data.IsFavorite, data.Rating, DateTime.UtcNow)))
+        if (data is null)
         {
             return;
         }
 
-        data.IsFavorite = intent.Favorite;
-        data.Rating = intent.Rating;
-        _userDataManager.SaveUserData(user, item, data, UserDataSaveReason.UpdateUserRating, CancellationToken.None);
-        _logger.LogInformation("Heart and rating of '{Song}' for user {User} were wiped by a playback report and written back (favourite {Favorite}, rating {Rating})", item.Name, userId, intent.Favorite, intent.Rating);
+        var marksWiped = intent is not null && !intent.Matches(new MarkIntent(data.IsFavorite, data.Rating, DateTime.UtcNow));
+        var countWiped = count is int target && data.PlayCount < target;
+        if (!marksWiped && !countWiped)
+        {
+            return;
+        }
+
+        if (marksWiped)
+        {
+            data.IsFavorite = intent!.Favorite;
+            data.Rating = intent.Rating;
+        }
+
+        if (countWiped)
+        {
+            data.PlayCount = count!.Value;
+        }
+
+        // A repair of the marks keeps its reason (an explicit mark change); a repair of the count alone is saved as a
+        // progress report, which no guard treats as an explicit change.
+        _userDataManager.SaveUserData(user, item, data, marksWiped ? UserDataSaveReason.UpdateUserRating : UserDataSaveReason.PlaybackProgress, CancellationToken.None);
+        if (marksWiped)
+        {
+            _logger.LogInformation("Heart and rating of '{Song}' for user {User} were wiped by a playback report and written back (favourite {Favorite}, rating {Rating})", item.Name, userId, intent!.Favorite, intent.Rating);
+        }
+
+        if (countWiped)
+        {
+            _logger.LogInformation("Play count of '{Song}' for user {User} was wiped by a playback report and written back (lost {Lost}, restored {Restored})", item.Name, userId, lost, count!.Value);
+        }
     }
 
     private static readonly Regex ClientField = new("(Client|Device)=\"([^\"]*)\"", RegexOptions.Compiled | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(50));
@@ -258,7 +303,7 @@ public sealed class AutoPlaylistWorker : IHostedService, IDisposable
         try
         {
             LogMarkChange(e);
-            GuardMarks(e);
+            GuardReports(e);
             var config = Plugin.Instance?.Configuration;
             if (config is not null && IsRelevant(e.Item, e.SaveReason, config))
             {
